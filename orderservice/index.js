@@ -6,14 +6,14 @@ const mongoose = require('mongoose');
 
 const app = express();
 
-const PORT = process.env.PORT || 4003;
+const PORT = process.env.PORT || 8083;
 const MONGO_URL =
     process.env.MONGO_URL ||
     'mongodb+srv://trvictor2512:JMFFqg5yquRuw4GE@cluster0.5ax6vp8.mongodb.net/';
 const DB_NAME = process.env.DB_NAME || 'dbfood';
 
-const USER_SERVICE_URL = process.env.USER_SERVICE_URL || 'http://localhost:4001';
-const FOOD_SERVICE_URL = process.env.FOOD_SERVICE_URL || 'http://localhost:4002';
+const USER_SERVICE_URL = process.env.USER_SERVICE_URL || 'http://localhost:8081';
+const FOOD_SERVICE_URL = process.env.FOOD_SERVICE_URL || 'http://localhost:8082';
 
 app.use(cors());
 app.use(express.json());
@@ -34,15 +34,67 @@ const orderSchema = new mongoose.Schema(
         totalAmount: { type: Number, required: true },
         status: {
             type: String,
-            enum: ['PENDING_PAYMENT', 'PAID', 'COD_PENDING', 'COMPLETED', 'CANCELLED'],
-            default: 'PENDING_PAYMENT'
+            enum: ['PENDING', 'PAID', 'CANCELLED', 'PENDING_PAYMENT', 'COD_PENDING', 'COMPLETED'],
+            default: 'PENDING'
         },
-        paymentMethod: { type: String, enum: ['COD', 'Banking', null], default: null }
+        paymentMethod: { type: String, enum: ['COD', 'BANKING', 'Banking', null], default: null },
+        orderCode: { type: String, required: true }
     },
     { timestamps: true }
 );
 
 const Order = mongoose.model('Order', orderSchema);
+
+function normalizePaymentMethod(paymentMethod) {
+    if (!paymentMethod) {
+        return 'COD';
+    }
+    const normalized = String(paymentMethod).toUpperCase();
+    return normalized === 'BANKING' ? 'BANKING' : 'COD';
+}
+
+function normalizeStatus(status) {
+    if (!status) {
+        return 'PENDING';
+    }
+    if (status === 'PENDING_PAYMENT' || status === 'COD_PENDING') {
+        return 'PENDING';
+    }
+    return status;
+}
+
+function buildOrderCode(orderId) {
+    return `OD${String(orderId).slice(-6).toUpperCase()}`;
+}
+
+function toOrderDTO(orderDoc) {
+    const order = orderDoc.toObject ? orderDoc.toObject() : orderDoc;
+    return {
+        id: order._id?.toString() || order.id,
+        orderCode: order.orderCode || buildOrderCode(order._id || order.id),
+        userId: order.userId,
+        userName: order.userName,
+        paymentMethod: normalizePaymentMethod(order.paymentMethod),
+        status: normalizeStatus(order.status),
+        totalAmount: Number(order.totalAmount),
+        items: (order.items || []).map((item) => ({
+            foodId: item.foodId,
+            name: item.foodName || item.name,
+            price: Number(item.price),
+            quantity: Number(item.quantity),
+            subtotal: Number(item.subTotal || item.subtotal)
+        })),
+        createdAt: order.createdAt,
+        updatedAt: order.updatedAt
+    };
+}
+
+function unwrapServicePayload(payload) {
+    if (payload && typeof payload === 'object' && payload.data) {
+        return payload.data;
+    }
+    return payload;
+}
 
 app.get('/health', (_req, res) => {
     res.json({ service: 'orderservice', status: 'ok' });
@@ -53,7 +105,10 @@ app.get('/orders', async (req, res) => {
         const { userId } = req.query;
         const query = userId ? { userId } : {};
         const orders = await Order.find(query).sort({ createdAt: -1 });
-        return res.json(orders);
+        return res.json({
+            data: orders.map(toOrderDTO),
+            orders
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -65,7 +120,10 @@ app.get('/orders/:id', async (req, res) => {
         if (!order) {
             return res.status(404).json({ message: 'Order not found' });
         }
-        return res.json(order);
+        return res.json({
+            data: toOrderDTO(order),
+            order
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -73,7 +131,7 @@ app.get('/orders/:id', async (req, res) => {
 
 app.post('/orders', async (req, res) => {
     try {
-        const { userId, items } = req.body;
+        const { userId, items, paymentMethod } = req.body;
 
         if (!userId || !Array.isArray(items) || items.length === 0) {
             return res.status(400).json({ message: 'userId and items are required' });
@@ -83,7 +141,8 @@ app.post('/orders', async (req, res) => {
         if (!userResponse.ok) {
             return res.status(400).json({ message: 'Invalid user' });
         }
-        const user = await userResponse.json();
+        const userRaw = await userResponse.json();
+        const user = unwrapServicePayload(userRaw);
 
         const normalizedItems = [];
         let totalAmount = 0;
@@ -98,7 +157,8 @@ app.post('/orders', async (req, res) => {
                 return res.status(400).json({ message: `Food ${item.foodId} not found` });
             }
 
-            const food = await foodResponse.json();
+            const foodRaw = await foodResponse.json();
+            const food = unwrapServicePayload(foodRaw);
             if (!food.isAvailable) {
                 return res.status(400).json({ message: `Food ${food.name} is not available` });
             }
@@ -107,7 +167,7 @@ app.post('/orders', async (req, res) => {
             totalAmount += subTotal;
 
             normalizedItems.push({
-                foodId: food._id,
+                foodId: food._id || food.id,
                 foodName: food.name,
                 price: Number(food.price),
                 quantity: Number(item.quantity),
@@ -115,15 +175,26 @@ app.post('/orders', async (req, res) => {
             });
         }
 
+        const normalizedPaymentMethod = normalizePaymentMethod(paymentMethod);
+
         const order = await Order.create({
             userId,
             userName: user.name,
             items: normalizedItems,
             totalAmount,
-            status: 'PENDING_PAYMENT'
+            paymentMethod: normalizedPaymentMethod,
+            status: 'PENDING',
+            orderCode: 'PENDING_CODE'
         });
 
-        return res.status(201).json({ message: 'Order created successfully', order });
+        order.orderCode = buildOrderCode(order._id);
+        await order.save();
+
+        return res.status(201).json({
+            message: 'Order created successfully',
+            data: toOrderDTO(order),
+            order
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -138,7 +209,7 @@ app.put('/orders/:id/status', async (req, res) => {
 
         const order = await Order.findByIdAndUpdate(
             req.params.id,
-            { status, paymentMethod: paymentMethod || null },
+            { status: normalizeStatus(status), paymentMethod: normalizePaymentMethod(paymentMethod) },
             { new: true, runValidators: true }
         );
 
@@ -146,7 +217,11 @@ app.put('/orders/:id/status', async (req, res) => {
             return res.status(404).json({ message: 'Order not found' });
         }
 
-        return res.json({ message: 'Order status updated', order });
+        return res.json({
+            message: 'Order status updated',
+            data: toOrderDTO(order),
+            order
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }

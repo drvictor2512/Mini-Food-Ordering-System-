@@ -19,6 +19,8 @@ const foodSchema = new mongoose.Schema(
     {
         name: { type: String, required: true, trim: true },
         description: { type: String, default: '' },
+        category: { type: String, default: 'Khac' },
+        image: { type: String, default: '🍽️' },
         price: { type: Number, required: true, min: 0 },
         imageUrl: { type: String, default: '' },
         isAvailable: { type: Boolean, default: true }
@@ -32,22 +34,44 @@ const seedFoods = [
     {
         name: 'Com ga xoi mo',
         description: 'Com ga gion, sot ngot thanh',
+        category: 'Com',
+        image: '🍗',
         price: 45000,
         imageUrl: 'https://images.unsplash.com/photo-1512058564366-18510be2db19'
     },
     {
         name: 'Pho bo tai',
         description: 'Nuoc dung bo dam vi, banh pho tuoi',
+        category: 'Pho',
+        image: '🍜',
         price: 55000,
         imageUrl: 'https://images.unsplash.com/photo-1582878826629-29b7ad1cdc43'
     },
     {
         name: 'Bun cha Ha Noi',
         description: 'Cha nuong than, nuoc cham chua ngot',
+        category: 'Bun',
+        image: '🍲',
         price: 50000,
         imageUrl: 'https://images.unsplash.com/photo-1551183053-bf91a1d81141'
     }
 ];
+
+function toFoodDTO(foodDoc) {
+    const food = foodDoc.toObject ? foodDoc.toObject() : foodDoc;
+    return {
+        id: food._id?.toString() || food.id,
+        name: food.name,
+        description: food.description || '',
+        category: food.category || 'Khac',
+        image: food.image || '🍽️',
+        price: Number(food.price),
+        imageUrl: food.imageUrl || '',
+        isAvailable: food.isAvailable !== false,
+        createdAt: food.createdAt,
+        updatedAt: food.updatedAt
+    };
+}
 
 app.get('/health', (_req, res) => {
     res.json({ service: 'foodservice', status: 'ok' });
@@ -56,7 +80,10 @@ app.get('/health', (_req, res) => {
 app.get('/foods', async (_req, res) => {
     try {
         const foods = await Food.find().sort({ createdAt: -1 });
-        return res.json(foods);
+        return res.json({
+            data: foods.map(toFoodDTO),
+            foods
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -68,7 +95,10 @@ app.get('/foods/:id', async (req, res) => {
         if (!food) {
             return res.status(404).json({ message: 'Food not found' });
         }
-        return res.json(food);
+        return res.json({
+            data: toFoodDTO(food),
+            food
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -76,7 +106,7 @@ app.get('/foods/:id', async (req, res) => {
 
 app.post('/foods', async (req, res) => {
     try {
-        const { name, description, price, imageUrl, isAvailable } = req.body;
+        const { name, description, category, image, price, imageUrl, isAvailable } = req.body;
         if (!name || price === undefined) {
             return res.status(400).json({ message: 'name and price are required' });
         }
@@ -84,12 +114,18 @@ app.post('/foods', async (req, res) => {
         const food = await Food.create({
             name,
             description: description || '',
+            category: category || 'Khac',
+            image: image || '🍽️',
             price,
             imageUrl: imageUrl || '',
             isAvailable: isAvailable !== false
         });
 
-        return res.status(201).json({ message: 'Food created', food });
+        return res.status(201).json({
+            message: 'Food created',
+            data: toFoodDTO(food),
+            food
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -97,16 +133,20 @@ app.post('/foods', async (req, res) => {
 
 app.put('/foods/:id', async (req, res) => {
     try {
-        const { name, description, price, imageUrl, isAvailable } = req.body;
+        const { name, description, category, image, price, imageUrl, isAvailable } = req.body;
         const food = await Food.findByIdAndUpdate(
             req.params.id,
-            { name, description, price, imageUrl, isAvailable },
+            { name, description, category, image, price, imageUrl, isAvailable },
             { new: true, runValidators: true }
         );
         if (!food) {
             return res.status(404).json({ message: 'Food not found' });
         }
-        return res.json({ message: 'Food updated', food });
+        return res.json({
+            message: 'Food updated',
+            data: toFoodDTO(food),
+            food
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -118,7 +158,10 @@ app.delete('/foods/:id', async (req, res) => {
         if (!food) {
             return res.status(404).json({ message: 'Food not found' });
         }
-        return res.json({ message: 'Food deleted' });
+        return res.json({
+            message: 'Food deleted',
+            data: { id: req.params.id }
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -130,6 +173,11 @@ async function seedIfEmpty() {
         await Food.insertMany(seedFoods);
         console.log('Food data seeded');
     }
+
+    await Food.updateMany(
+        { $or: [{ category: { $exists: false } }, { image: { $exists: false } }] },
+        { $set: { category: 'Khac', image: '🍽️' } }
+    );
 }
 
 mongoose

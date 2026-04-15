@@ -12,7 +12,7 @@ const MONGO_URL =
     'mongodb+srv://trvictor2512:JMFFqg5yquRuw4GE@cluster0.5ax6vp8.mongodb.net/';
 const DB_NAME = process.env.DB_NAME || 'dbfood';
 
-const ORDER_SERVICE_URL = process.env.ORDER_SERVICE_URL || 'http://192.168.1.103:8083';
+const ORDER_SERVICE_URL = process.env.ORDER_SERVICE_URL || 'http://localhost:8083';
 
 app.use(cors());
 app.use(express.json());
@@ -20,7 +20,7 @@ app.use(express.json());
 const paymentSchema = new mongoose.Schema(
     {
         orderId: { type: String, required: true },
-        paymentMethod: { type: String, enum: ['COD', 'Banking'], required: true },
+        paymentMethod: { type: String, enum: ['COD', 'BANKING', 'Banking'], required: true },
         amount: { type: Number, required: true },
         status: { type: String, enum: ['SUCCESS', 'FAILED'], default: 'SUCCESS' }
     },
@@ -38,6 +38,21 @@ const notificationSchema = new mongoose.Schema(
 const Payment = mongoose.model('Payment', paymentSchema);
 const Notification = mongoose.model('Notification', notificationSchema);
 
+function normalizePaymentMethod(method) {
+    if (!method) {
+        return 'COD';
+    }
+    const normalized = String(method).toUpperCase();
+    return normalized === 'BANKING' ? 'BANKING' : 'COD';
+}
+
+function unwrapServicePayload(payload) {
+    if (payload && typeof payload === 'object' && payload.data) {
+        return payload.data;
+    }
+    return payload;
+}
+
 app.get('/health', (_req, res) => {
     res.json({ service: 'paymentnotifyservice', status: 'ok' });
 });
@@ -45,7 +60,15 @@ app.get('/health', (_req, res) => {
 app.get('/notifications', async (_req, res) => {
     try {
         const notifications = await Notification.find().sort({ createdAt: -1 }).limit(30);
-        return res.json(notifications);
+        return res.json({
+            data: notifications.map((item) => ({
+                id: item._id.toString(),
+                orderId: item.orderId,
+                message: item.message,
+                createdAt: item.createdAt
+            })),
+            notifications
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -53,14 +76,11 @@ app.get('/notifications', async (_req, res) => {
 
 app.post('/payments', async (req, res) => {
     try {
-        const { orderId, paymentMethod } = req.body;
+        const { orderId, paymentMethod, method } = req.body;
+        const selectedMethod = normalizePaymentMethod(paymentMethod || method);
 
-        if (!orderId || !paymentMethod) {
-            return res.status(400).json({ message: 'orderId and paymentMethod are required' });
-        }
-
-        if (!['COD', 'Banking'].includes(paymentMethod)) {
-            return res.status(400).json({ message: 'paymentMethod must be COD or Banking' });
+        if (!orderId || !(paymentMethod || method)) {
+            return res.status(400).json({ message: 'orderId and method are required' });
         }
 
         const orderResponse = await fetch(`${ORDER_SERVICE_URL}/orders/${orderId}`);
@@ -68,29 +88,31 @@ app.post('/payments', async (req, res) => {
             return res.status(404).json({ message: 'Order not found' });
         }
 
-        const order = await orderResponse.json();
-        const nextStatus = paymentMethod === 'COD' ? 'COD_PENDING' : 'PAID';
+        const orderRaw = await orderResponse.json();
+        const order = unwrapServicePayload(orderRaw);
+        const nextStatus = 'PAID';
 
         const updateResponse = await fetch(`${ORDER_SERVICE_URL}/orders/${orderId}/status`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: nextStatus, paymentMethod })
+            body: JSON.stringify({ status: nextStatus, paymentMethod: selectedMethod })
         });
 
         if (!updateResponse.ok) {
             return res.status(500).json({ message: 'Could not update order status' });
         }
 
-        const updatedOrderPayload = await updateResponse.json();
+        const updatedOrderPayloadRaw = await updateResponse.json();
+        const updatedOrderPayload = unwrapServicePayload(updatedOrderPayloadRaw);
 
         const payment = await Payment.create({
             orderId,
-            paymentMethod,
+            paymentMethod: selectedMethod,
             amount: Number(order.totalAmount),
             status: 'SUCCESS'
         });
 
-        const notifyMessage = `Order ${orderId} payment successful with ${paymentMethod}`;
+        const notifyMessage = `Order ${orderId} payment successful with ${selectedMethod}`;
         console.log(`[NOTIFICATION] ${notifyMessage}`);
 
         const notification = await Notification.create({
@@ -100,8 +122,25 @@ app.post('/payments', async (req, res) => {
 
         return res.status(201).json({
             message: 'Payment successful',
+            data: {
+                payment: {
+                    id: payment._id.toString(),
+                    orderId: payment.orderId,
+                    paymentMethod: payment.paymentMethod,
+                    amount: payment.amount,
+                    status: payment.status,
+                    createdAt: payment.createdAt
+                },
+                order: updatedOrderPayload,
+                notification: {
+                    id: notification._id.toString(),
+                    orderId: notification.orderId,
+                    message: notification.message,
+                    createdAt: notification.createdAt
+                }
+            },
             payment,
-            order: updatedOrderPayload.order,
+            order: updatedOrderPayload,
             notification
         });
     } catch (error) {

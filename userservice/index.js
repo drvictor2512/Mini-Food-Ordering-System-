@@ -8,7 +8,7 @@ const jwt = require('jsonwebtoken');
 
 const app = express();
 
-const PORT = process.env.PORT || 4001;
+const PORT = process.env.PORT || 8081;
 const MONGO_URL =
     process.env.MONGO_URL ||
     'mongodb+srv://trvictor2512:JMFFqg5yquRuw4GE@cluster0.5ax6vp8.mongodb.net/';
@@ -53,6 +53,16 @@ function sanitizeUser(userDoc) {
     return user;
 }
 
+function toUserDTO(userDoc) {
+    const user = sanitizeUser(userDoc);
+    return {
+        id: user._id?.toString() || user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role
+    };
+}
+
 app.get('/health', (_req, res) => {
     res.json({ service: 'userservice', status: 'ok' });
 });
@@ -79,6 +89,7 @@ app.post('/register', async (req, res) => {
 
         return res.status(201).json({
             message: 'Register successful',
+            data: toUserDTO(user),
             user: sanitizeUser(user)
         });
     } catch (error) {
@@ -104,9 +115,15 @@ app.post('/login', async (req, res) => {
             return res.status(401).json({ message: 'Invalid credentials' });
         }
 
+        const token = createJwtToken(user);
+
         return res.json({
             message: 'Login successful',
-            token: createJwtToken(user),
+            data: {
+                ...toUserDTO(user),
+                token
+            },
+            token,
             user: sanitizeUser(user)
         });
     } catch (error) {
@@ -117,7 +134,10 @@ app.post('/login', async (req, res) => {
 app.get('/users', async (_req, res) => {
     try {
         const users = await User.find().sort({ createdAt: -1 });
-        return res.json(users.map(sanitizeUser));
+        return res.json({
+            data: users.map(toUserDTO),
+            users: users.map(sanitizeUser)
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
@@ -129,7 +149,10 @@ app.get('/users/:id', async (req, res) => {
         if (!user) {
             return res.status(404).json({ message: 'User not found' });
         }
-        return res.json(sanitizeUser(user));
+        return res.json({
+            data: toUserDTO(user),
+            user: sanitizeUser(user)
+        });
     } catch (error) {
         return res.status(500).json({ message: error.message });
     }
